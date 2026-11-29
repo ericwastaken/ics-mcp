@@ -159,6 +159,8 @@ def _fetch_raw() -> bytes:
     with httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=False, trust_env=False) as client:
         for _ in range(6):
             url = _validate_url(url, allowed_hosts, allow_local_http=allow_local_http)
+            if urlsplit(url).scheme == "https":
+                allow_local_http = False
             with client.stream("GET", url, headers=headers) as response:
                 if response.status_code in (301, 302, 303, 307, 308):
                     location = response.headers.get("location")
@@ -272,11 +274,15 @@ def _event_to_dict(component: Any) -> dict[str, Any]:
     }
 
 
-def _validate_range(start: datetime, end: datetime) -> None:
+def _validate_range(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    # Same-zone datetime comparisons otherwise use wall time across a DST fold.
+    start = start.astimezone(timezone.utc)
+    end = end.astimezone(timezone.utc)
     if end < start:
         raise ValueError("end must be on or after start")
     if end - start > timedelta(days=MAX_QUERY_DAYS):
         raise ValueError("Query range must not exceed 366 days")
+    return start, end
 
 
 def _check_expansion_budget(cal: Calendar, start: datetime, end: datetime) -> None:
@@ -294,7 +300,7 @@ def _check_expansion_budget(cal: Calendar, start: datetime, end: datetime) -> No
         if first is None:
             raise ValueError("Calendar event is missing a valid start")
         duration = getattr(component.get("duration"), "dt", timedelta())
-        length = max(timedelta(), (last - first) if last else duration)
+        length = max(timedelta(), (last.astimezone(timezone.utc) - first.astimezone(timezone.utc)) if last else duration)
         candidates += 1
         for name in ("rdate", "exdate"):
             values = component.get(name, [])
@@ -331,12 +337,31 @@ def _check_expansion_budget(cal: Calendar, start: datetime, end: datetime) -> No
             raise ValueError("Calendar recurrence expansion exceeds the safety budget; use a smaller range or a simpler feed")
 
 
+def _overlaps(event: dict[str, Any], start: datetime, end: datetime) -> bool:
+    first = datetime.fromisoformat(event["start"]).astimezone(timezone.utc)
+    last = datetime.fromisoformat(event["end"]).astimezone(timezone.utc) if event["end"] else first
+    if first == last:
+        return first == start if start == end else start <= first < end
+    if start == end:
+        return first <= start < last
+    return first < end and start < last
+
+
 def _events_between(start: datetime, end: datetime) -> list[dict[str, Any]]:
-    _validate_range(start, end)
+    start, end = _validate_range(start, end)
+    local_start, local_end = start.astimezone(LOCAL_TZ), end.astimezone(LOCAL_TZ)
+    start_offset = local_start.utcoffset() or timedelta()
+    end_offset = local_end.utcoffset() or timedelta()
+    padding = abs(end_offset - start_offset)
+    # Fixed offsets prevent the recurrence library's timedelta arithmetic from
+    # resetting fold=1. Local clocks preserve floating and all-day semantics;
+    # padding plus the UTC overlap filter handles a change of offset in the span.
+    query_start = local_start.replace(tzinfo=timezone(start_offset)) - padding
+    query_end = local_end.replace(tzinfo=timezone(end_offset)) + padding
     cal = _get_calendar()
     try:
-        _check_expansion_budget(cal, start, end)
-        occurrences = recurring_ical_events.of(cal).between(start, end)
+        _check_expansion_budget(cal, query_start.astimezone(timezone.utc), query_end.astimezone(timezone.utc))
+        occurrences = recurring_ical_events.of(cal).between(query_start, query_end)
     except Exception:
         raise ValueError("Calendar could not be expanded within its safety budget; use a smaller range or check the feed") from None
     events = []
@@ -345,6 +370,8 @@ def _events_between(start: datetime, end: datetime) -> list[dict[str, Any]]:
         if str(component.get("status", "")).upper() == "CANCELLED":
             continue
         event = _event_to_dict(component)
+        if not _overlaps(event, start, end):
+            continue
         result_bytes += len(json.dumps(event, ensure_ascii=True).encode("utf-8"))
         if len(events) >= MAX_EVENTS or result_bytes > MAX_RESULT_BYTES:
             raise ValueError("Calendar results exceed the 1000-event or 2 MiB limit; use a smaller range")

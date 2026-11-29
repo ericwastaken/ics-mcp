@@ -205,6 +205,65 @@ class CalendarTests(unittest.TestCase):
             self.assertEqual([event["uid"] for event in server.list_events("2026-11-01", "2026-11-01")["events"]], ["early", "late"])
 
 
+    def test_valid_dst_fold_range_uses_instants(self):
+        raw = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:early\r\nDTSTART:20261101T054500Z\r\nDTEND:20261101T055000Z\r\nSUMMARY:Fixture early\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:late\r\nDTSTART:20261101T060500Z\r\nDTEND:20261101T061000Z\r\nSUMMARY:Fixture late\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        with calendar_fixture(raw):
+            start, end = "2026-11-01T01:30:00-04:00", "2026-11-01T01:15:00-05:00"
+            listed = server.list_events(start, end)
+            self.assertEqual([event["uid"] for event in listed["events"]], ["early", "late"])
+            self.assertEqual(server.search_events("fixture", start, end)["count"], 2)
+
+
+    def test_reversed_dst_fold_range_rejected_before_fetch(self):
+        start, end = "2026-11-01T01:15:00-05:00", "2026-11-01T01:30:00-04:00"
+        with patch.object(server, "_get_calendar") as fetched:
+            for function, args in ((server.list_events, (start, end)), (server.search_events, ("fixture", start, end))):
+                with self.subTest(function=function.__name__), self.assertRaisesRegex(ValueError, "on or after"):
+                    function(*args)
+            fetched.assert_not_called()
+
+
+    def test_elapsed_span_over_limit_rejected_before_fetch(self):
+        start, end = "2025-11-02T01:30:00-04:00", "2026-11-03T01:00:00-05:00"
+        with patch.object(server, "_get_calendar") as fetched:
+            with self.assertRaisesRegex(ValueError, "366 days"):
+                server.list_events(start, end)
+            fetched.assert_not_called()
+
+
+    def test_elapsed_span_within_limit_is_allowed(self):
+        empty = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+        with calendar_fixture(empty):
+            result = server.list_events("2025-03-09T01:30:00-05:00", "2026-03-10T02:00:00-04:00")
+            self.assertEqual(result["count"], 0)
+
+
+    def test_all_day_dates_across_dst_keep_local_boundaries(self):
+        raw = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:fold-day\r\nDTSTART;VALUE=DATE:20261101\r\nDTEND;VALUE=DATE:20261102\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:next-day\r\nDTSTART;VALUE=DATE:20261102\r\nDTEND;VALUE=DATE:20261103\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        with calendar_fixture(raw):
+            result = server.list_events("2026-11-01T00:00:00-04:00", "2026-11-02T00:00:00-05:00")
+            self.assertEqual([event["uid"] for event in result["events"]], ["fold-day"])
+            self.assertTrue(result["events"][0]["all_day"])
+            late = server.list_events("2026-11-01T23:30:00-05:00", "2026-11-01T23:45:00-05:00")
+            self.assertEqual([event["uid"] for event in late["events"]], ["fold-day"])
+
+
+    def test_floating_times_use_local_clock_during_fold(self):
+        raw = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:floating\r\nDTSTART:20261101T014000\r\nDTEND:20261101T015000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        with calendar_fixture(raw):
+            result = server.list_events("2026-11-01T01:30:00-04:00", "2026-11-01T01:15:00-05:00")
+            self.assertEqual([event["uid"] for event in result["events"]], ["floating"])
+            after_first_fold = server.list_events("2026-11-01T01:30:00-05:00", "2026-11-01T02:00:00-05:00")
+            self.assertEqual(after_first_fold["count"], 0)
+
+
+    def test_dst_padding_does_not_return_outside_timed_events(self):
+        raw = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:outside\r\nDTSTART:20261101T063000Z\r\nDTEND:20261101T064000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        with calendar_fixture(raw):
+            result = server.list_events("2026-11-01T01:30:00-04:00", "2026-11-01T01:15:00-05:00")
+            self.assertEqual(result["count"], 0)
+
+
 class FetchTests(unittest.TestCase):
 
 
@@ -240,6 +299,41 @@ class FetchTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     server._fetch_raw()
                 self.assertEqual(len(seen), 1)
+
+
+    def test_http_upgrade_cannot_downgrade(self):
+        seen = []
+
+
+        def response(request):
+            seen.append(str(request.url))
+            if len(seen) == 1:
+                return httpx.Response(302, headers={"location": "https://127.0.0.1/secure"})
+            if len(seen) == 2:
+                return httpx.Response(302, headers={"location": "http://127.0.0.1/insecure"})
+            return httpx.Response(200, content=FIXTURE)
+
+
+        with http_fixture(response, url="http://127.0.0.1/feed"):
+            with self.assertRaisesRegex(RuntimeError, "not permitted"):
+                server._fetch_raw()
+        self.assertEqual(seen, ["http://127.0.0.1/feed", "https://127.0.0.1/secure"])
+
+
+    def test_http_upgrade_can_complete_over_https(self):
+        seen = []
+
+
+        def response(request):
+            seen.append(request.url.scheme)
+            if len(seen) == 1:
+                return httpx.Response(302, headers={"location": "https://127.0.0.1/secure"})
+            return httpx.Response(200, content=FIXTURE)
+
+
+        with http_fixture(response, url="http://127.0.0.1/feed"):
+            self.assertEqual(server._fetch_raw(), FIXTURE)
+        self.assertEqual(seen, ["http", "https"])
 
 
     def test_explicit_redirect_host_allowlist(self):

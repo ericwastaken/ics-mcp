@@ -40,11 +40,11 @@ All configuration is via environment variables:
 
 ## Limits and event handling
 
-A bare ISO end date includes the whole day; an explicit timestamp, including midnight, is used as supplied. Cancelled occurrences are excluded after recurrence expansion, all-day end dates remain exclusive, and results are sorted by absolute time across DST transitions. Event `URL` fields are returned when supplied. All five tools carry read-only MCP annotations.
+A bare ISO end date includes the whole day; an explicit timestamp, including midnight, is used as supplied. Ordering and elapsed query spans are validated by UTC instant across DST transitions. Event selection preserves local all-day and floating-time behavior, and returned times use `ICS_TIMEZONE`. Cancelled occurrences are excluded after recurrence expansion, all-day end dates remain exclusive, and results are sorted by absolute time. Event `URL` fields are returned when supplied. All five tools carry read-only MCP annotations.
 
 Feeds are limited to 2 MiB of decoded content. Query spans cannot exceed 366 days, and results are limited to 1,000 events and approximately 2 MiB of event data. Conservative recurrence budgets are checked before expansion. Expensive calendars may be rejected even when filters would yield fewer events; results are rejected rather than silently truncated. See [the hardening notes](docs/HARDENING.md) for tradeoffs and compatibility changes.
 
-HTTPS and `webcal://` are supported. Plain HTTP is restricted to loopback fixtures. Redirects are limited to five and checked before each request; HTTPS cannot downgrade to HTTP. Additional redirect hosts require `ICS_ALLOWED_HOSTS`. Inherited proxy environment variables are not used. The cache uses a monotonic clock and a failed refresh remains an error rather than silently serving expired data.
+HTTPS and `webcal://` are supported. Plain HTTP is restricted to loopback fixtures. Redirects are limited to five and checked before each request; after any HTTPS hop, later HTTP redirects are rejected, including chains that started on loopback HTTP. Additional redirect hosts require `ICS_ALLOWED_HOSTS`. Inherited proxy environment variables are not used. The cache uses a monotonic clock and a failed refresh remains an error rather than silently serving expired data.
 
 ## Usage
 

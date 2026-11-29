@@ -12,7 +12,9 @@ The timeout covers individual network operations. DNS resolution, redirects and 
 
 ## Dates and returned events
 
-An explicit midnight end timestamp no longer expands to the end of that day. Whole-day expansion applies only to bare ISO dates and the supported relative date words. Reversed ranges are rejected by both list and search, and ranges wider than 366 days fail before fetching. An invalid explicit IANA timezone now fails startup instead of silently falling back.
+An explicit midnight end timestamp no longer expands to the end of that day. Whole-day expansion applies only to bare ISO dates and the supported relative date words. Reversed ranges are rejected by both list and search, and ranges wider than 366 elapsed days fail before fetching. Bounds are normalized to UTC for ordering and elapsed-span validation. The recurrence library receives fixed-offset local bounds, padded by the offset change across the interval, because its datetime arithmetic can reset the DST fold and UTC-only bounds shift floating/all-day selection. Recurrence work is budgeted over that padded interval; a final UTC overlap filter removes extra occurrences. Event output remains in the configured timezone. An invalid explicit IANA timezone now fails startup instead of silently falling back.
+
+The loopback HTTP exception is permanently disabled as soon as a redirect chain reaches HTTPS. A loopback HTTP-to-HTTPS upgrade is allowed, but a later return to HTTP is rejected before that request is issued.
 
 Cancelled occurrences are filtered after recurrence expansion so that a cancelled detached override does not resurrect its original occurrence. Existing all-day exclusive end dates, EXDATE and DST behavior are retained. Sorting uses absolute instants to order repeated local times correctly at the autumn DST transition. Event `URL` values are preserved when supplied; the connector does not invent booking links.
 
