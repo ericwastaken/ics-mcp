@@ -11,6 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
+import time
 
 import anyio
 import httpx
@@ -187,6 +188,49 @@ class CalendarTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "safety budget"):
                 server.list_events("2026-11-29", "2026-11-29")
             expand.assert_not_called()
+
+
+    def test_impossible_positions_rejected_before_worker(self):
+        for positions in ("2", "-2", "2,-2"):
+            raw = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:empty\r\nDTSTART:20261129T120000Z\r\nRRULE:FREQ=MINUTELY;BYSECOND=0;BYSETPOS=" + positions + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").encode()
+            with self.subTest(positions=positions), calendar_fixture(raw), patch.object(server, "_expand_bounded") as expand:
+                with self.assertRaisesRegex(ValueError, "safety budget"):
+                    server.list_events("2026-11-29T12:00:00Z", "2026-11-29T12:01:00Z")
+                expand.assert_not_called()
+
+
+    def test_impossible_exrule_positions_rejected_before_worker(self):
+        raw = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:empty-exrule\r\nDTSTART:20261129T120000Z\r\nRRULE:FREQ=MINUTELY;COUNT=2\r\nEXRULE:FREQ=MINUTELY;BYSECOND=0;BYSETPOS=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        with calendar_fixture(raw), patch.object(server, "_expand_bounded") as expand:
+            with self.assertRaisesRegex(ValueError, "safety budget"):
+                server.list_events("2026-11-29T12:00:00Z", "2026-11-29T12:01:00Z")
+            expand.assert_not_called()
+
+
+    def test_valid_positive_negative_and_mixed_positions(self):
+        for positions in ("1", "-1", "1,2"):
+            raw = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:valid-position\r\nDTSTART:20261129T120000Z\r\nRRULE:FREQ=MINUTELY;BYSECOND=0;BYSETPOS=" + positions + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").encode()
+            with self.subTest(positions=positions), calendar_fixture(raw):
+                self.assertEqual(server.list_events("2026-11-29T12:00:00Z", "2026-11-29T12:02:00Z")["count"], 2)
+
+
+    def test_other_empty_filter_is_bounded_by_actual_worker_timeout(self):
+        # The conservative MONTHLY upper bound cannot prove this ordinal rule
+        # empty. The process deadline must still bound its actual iterator work.
+        raw = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:empty-month\r\nDTSTART:20261101T120000Z\r\nRRULE:FREQ=MONTHLY;BYDAY=1MO;BYSETPOS=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        with calendar_fixture(raw), patch.object(server, "MAX_EXPANSION_SECONDS", 0.5):
+            started = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "time limit"):
+                server.list_events("2026-11-01T12:00:00Z", "2026-11-01T12:01:00Z")
+            self.assertLess(time.monotonic() - started, 5)
+
+
+    def test_worker_error_is_sanitized(self):
+        result = subprocess.CompletedProcess([], 1, "", "private fixture-secret traceback")
+        with calendar_fixture(), patch.object(server.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(ValueError, "worker") as caught:
+                server.list_events("2026-11-29", "2026-11-29")
+            self.assertNotIn("fixture-secret", str(caught.exception))
 
 
     def test_results_are_bounded(self):

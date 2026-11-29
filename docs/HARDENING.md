@@ -26,7 +26,11 @@ The feed and serialized event-data limits are each 2 MiB. A query can return no 
 
 Before calling the recurrence library, the server estimates recurrence periods from DTSTART to the query end and the possible candidate occurrences within the requested overlap window. It accounts for interval, BY-time multiplicity, weekly/monthly/yearly day multiplicity, explicit dates and exclusion rules. Budgets are 100,000 estimated recurrence steps and 10,000 estimated expansion candidates. The estimate is intentionally conservative: filters such as BYSETPOS can reduce actual output but do not increase the allowed budget. Large or old recurring calendars may require a simpler feed even for a narrow range.
 
-These limits reduce accidental excessive work. They do not make the Python parser or recurrence library a security sandbox for hostile inputs, impose an operating-system memory quota, or provide a strict CPU deadline. Provision trusted personal feeds and retain service-level resource controls where required.
+Preflight also rejects positional selections that cannot select any candidate within a frequency period, for both RRULE and EXRULE. For example, `FREQ=MINUTELY;BYSECOND=0;BYSETPOS=2` has at most one candidate per minute and cannot select position two. Positive, negative and mixed positions remain supported when at least one can select a candidate. The bound is conservative; it is not an exhaustive recurrence satisfiability solver.
+
+Estimated work cannot bound an iterator that scans empty filtered periods without yielding. Actual expansion therefore runs through the installed package's internal Python worker, using the same interpreter and a five-second subprocess execution timeout. A timeout kills and reaps that owned child rather than leaving its iterator running in the MCP process. Startup and operating-system cleanup can add overhead; this is not an overall HTTP or tool deadline. Each worker reads calendar input and returns bounded results through anonymous pipes, opens no network connection, and requires no writable checkout or dependency downloads. Its environment omits `ICS_URL`, raw stderr is not forwarded, and worker failures return fixed error messages rather than private calendar data or tracebacks.
+
+These limits reduce accidental excessive work. They do not make the Python parser or recurrence library a security sandbox for hostile inputs or impose an operating-system memory quota. Provision trusted personal feeds and retain service-level resource controls where required.
 
 ## Dependency and verification record
 

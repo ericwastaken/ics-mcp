@@ -22,6 +22,8 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -73,6 +75,7 @@ MAX_EVENTS = 1000
 MAX_EXPANSION_CANDIDATES = 10000
 MAX_RECURRENCE_STEPS = 100000
 MAX_RESULT_BYTES = 2 * 1024 * 1024
+MAX_EXPANSION_SECONDS = 5
 RECURRENCE_PERIOD_SECONDS = {
     "SECONDLY": 1,
     "MINUTELY": 60,
@@ -318,6 +321,14 @@ def _check_expansion_budget(cal: Calendar, start: datetime, end: datetime) -> No
                 multiplier = 1
                 for field in RECURRENCE_TIME_FIELDS.get(freq, ()):
                     multiplier *= max(1, len(rule.get(field, [])))
+                # A positional selection outside every possible timeset can
+                # make dateutil scan empty periods without ever yielding.
+                positions = rule.get("BYSETPOS", [])
+                period_limit = {"WEEKLY": 7, "MONTHLY": 31, "YEARLY": 366}.get(freq, 1)
+                for field in RECURRENCE_TIME_FIELDS.get(freq, ()):
+                    period_limit *= max(1, len({int(value) for value in rule.get(field, [])}))
+                if positions and not any(0 < abs(int(position)) <= period_limit for position in positions):
+                    raise ValueError("Calendar recurrence positions cannot select an occurrence")
                 if freq == "WEEKLY":
                     multiplier *= max(1, len(rule.get("BYDAY", [])))
                 elif freq == "MONTHLY" and ("BYDAY" in rule or "BYMONTHDAY" in rule):
@@ -347,6 +358,42 @@ def _overlaps(event: dict[str, Any], start: datetime, end: datetime) -> bool:
     return first < end and start < last
 
 
+def _expand_bounded(cal: Calendar, query_start: datetime, query_end: datetime,
+                    start: datetime, end: datetime) -> list[dict[str, Any]]:
+    """Bound actual iterator work, including rules that never yield a result."""
+    request = {
+        "calendar": cal.to_ical().decode("utf-8"),
+        "query_start": query_start.isoformat(), "query_end": query_end.isoformat(),
+        "start": start.isoformat(), "end": end.isoformat(),
+        "timezone": getattr(LOCAL_TZ, "key", None),
+        "offset_seconds": int((start.astimezone(LOCAL_TZ).utcoffset() or timedelta()).total_seconds()),
+        "max_events": MAX_EVENTS, "max_result_bytes": MAX_RESULT_BYTES,
+    }
+    environment = dict(os.environ)
+    environment.pop("ICS_URL", None)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "ics_mcp._expand"],
+            input=json.dumps(request), capture_output=True, text=True,
+            timeout=MAX_EXPANSION_SECONDS, env=environment,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("Calendar recurrence expansion exceeded its time limit; use a simpler feed") from None
+    except OSError:
+        raise ValueError("Calendar recurrence worker could not be started") from None
+    try:
+        response = json.loads(result.stdout)
+    except (TypeError, json.JSONDecodeError):
+        raise ValueError("Calendar recurrence worker returned an invalid result") from None
+    if result.returncode or not isinstance(response, dict):
+        raise ValueError("Calendar recurrence worker failed")
+    if response.get("error") == "result_limit":
+        raise ValueError("Calendar results exceed the 1000-event or 2 MiB limit; use a smaller range")
+    if response.get("error") or not isinstance(response.get("events"), list):
+        raise ValueError("Calendar could not be expanded; check the feed or use a simpler one")
+    return response["events"]
+
+
 def _events_between(start: datetime, end: datetime) -> list[dict[str, Any]]:
     start, end = _validate_range(start, end)
     local_start, local_end = start.astimezone(LOCAL_TZ), end.astimezone(LOCAL_TZ)
@@ -361,23 +408,9 @@ def _events_between(start: datetime, end: datetime) -> list[dict[str, Any]]:
     cal = _get_calendar()
     try:
         _check_expansion_budget(cal, query_start.astimezone(timezone.utc), query_end.astimezone(timezone.utc))
-        occurrences = recurring_ical_events.of(cal).between(query_start, query_end)
     except Exception:
         raise ValueError("Calendar could not be expanded within its safety budget; use a smaller range or check the feed") from None
-    events = []
-    result_bytes = 0
-    for component in occurrences:
-        if str(component.get("status", "")).upper() == "CANCELLED":
-            continue
-        event = _event_to_dict(component)
-        if not _overlaps(event, start, end):
-            continue
-        result_bytes += len(json.dumps(event, ensure_ascii=True).encode("utf-8"))
-        if len(events) >= MAX_EVENTS or result_bytes > MAX_RESULT_BYTES:
-            raise ValueError("Calendar results exceed the 1000-event or 2 MiB limit; use a smaller range")
-        events.append(event)
-    events.sort(key=lambda e: (datetime.fromisoformat(e["start"]).timestamp() if e["start"] else float("-inf"), e["summary"]))
-    return events
+    return _expand_bounded(cal, query_start, query_end, start, end)
 
 
 def _summarize(events: list[dict[str, Any]], *, include_description: bool) -> dict[str, Any]:
