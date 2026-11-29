@@ -400,17 +400,69 @@ class FetchTests(unittest.TestCase):
 
 
     def test_webcal_conversion(self):
+        for scheme in ("webcal", "WEBCAL", "WebCal"):
+            seen = []
+
+
+            def response(request):
+                seen.append(request.url.scheme)
+                return httpx.Response(200, content=FIXTURE)
+
+
+            with self.subTest(scheme=scheme), http_fixture(response, url=FEED_URL.replace("https://", scheme + "://")):
+                self.assertEqual(server._fetch_raw(), FIXTURE)
+            self.assertEqual(seen, ["https"])
+
+
+    def test_idna_same_host_redirect(self):
+        for original, destination in (("b\u00fccher.example", "xn--bcher-kva.example"), ("xn--bcher-kva.example", "B\u00dcCHER.EXAMPLE")):
+            seen = []
+
+
+            def response(request):
+                seen.append(request.url.raw_host)
+                if len(seen) == 1:
+                    return httpx.Response(302, headers={"location": ("https://" + destination + "/final.ics").encode("utf-8")})
+                return httpx.Response(200, content=FIXTURE)
+
+
+            with self.subTest(original=original), http_fixture(response, url="https://" + original + "/feed.ics"):
+                self.assertEqual(server._fetch_raw(), FIXTURE)
+            self.assertEqual(seen, [b"xn--bcher-kva.example"] * 2)
+
+
+    def test_idna_extra_redirect_host_allowlist(self):
+        for allowed, destination in (("b\u00fccher.example", "xn--bcher-kva.example"), ("xn--bcher-kva.example", "b\u00fccher.example")):
+            seen = []
+
+
+            def response(request):
+                seen.append(request.url.raw_host)
+                if len(seen) == 1:
+                    return httpx.Response(302, headers={"location": ("https://" + destination + "/feed.ics").encode("utf-8")})
+                return httpx.Response(200, content=FIXTURE)
+
+
+            with self.subTest(allowed=allowed), patch.object(server, "EXTRA_FEED_HOSTS", frozenset({allowed})), http_fixture(response):
+                self.assertEqual(server._fetch_raw(), FIXTURE)
+            self.assertEqual(seen, [b"calendar.example", b"xn--bcher-kva.example"])
+
+
+    def test_idna_disallowed_or_invalid_redirect_never_contacted(self):
         seen = []
 
 
         def response(request):
-            seen.append(request.url.scheme)
-            return httpx.Response(200, content=FIXTURE)
+            seen.append(request.url)
+            return httpx.Response(302, headers={"location": "https://b\u00fccher.example/feed.ics".encode("utf-8")})
 
 
-        with http_fixture(response, url=FEED_URL.replace("https://", "webcal://")):
-            self.assertEqual(server._fetch_raw(), FIXTURE)
-        self.assertEqual(seen, ["https"])
+        with http_fixture(response):
+            with self.assertRaisesRegex(RuntimeError, "not permitted"):
+                server._fetch_raw()
+        self.assertEqual(len(seen), 1)
+        with self.assertRaisesRegex(RuntimeError, "not permitted"):
+            server._validate_url("https://invalid\ud800.example/feed.ics", frozenset({"calendar.example"}))
 
 
     def test_remote_plain_http_rejected(self):

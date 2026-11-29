@@ -8,6 +8,8 @@ Private URL logging and safe fetch/parser errors are addressed by a separate com
 
 Feed downloads stream rather than loading an unlimited response into memory. File reads use the same byte limit. HTTPS and `webcal://` are supported; plain HTTP is restricted to loopback fixtures. Each redirect is checked against the original host plus optional explicit additional hosts, and HTTPS cannot downgrade to HTTP. Embedded credentials and nonstandard HTTPS ports are rejected. Redirect responses do not allow the assistant to choose an arbitrary fetch URL. System proxy environment variables are not used.
 
+URL schemes are case-insensitive, so uppercase and mixed-case `webcal` URLs also convert to HTTPS. Original hosts, redirect destinations and `ICS_ALLOWED_HOSTS` entries use HTTPX's ASCII/IDNA hostname normalization before comparison. Equivalent Unicode and punycode spellings match without granting access to other hosts or permitting a protocol downgrade.
+
 The timeout covers individual network operations. DNS resolution, redirects and multiple network operations can exceed that value in total. There is no claim of a hard wall-clock deadline or automatic retry. Network failures remain visible to the caller through sanitized error categories.
 
 ## Dates and returned events

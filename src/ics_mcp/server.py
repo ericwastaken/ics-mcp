@@ -117,10 +117,15 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 _cache: dict[str, Any] = {"fetched_at": 0.0, "calendar": None, "raw_len": 0}
 
 
+def _normalized_host(value: str) -> str:
+    """Compare the same ASCII/IDNA representation that HTTPX will request."""
+    return httpx.URL(scheme="https", host=value).raw_host.decode("ascii")
+
+
 def _validate_url(value: str, allowed_hosts: frozenset[str], *, allow_local_http: bool = False) -> str:
     try:
         parsed = urlsplit(value)
-        host = (parsed.hostname or "").lower()
+        host = _normalized_host(parsed.hostname or "")
         local_http = allow_local_http and parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}
         if (
             parsed.username is not None
@@ -132,7 +137,7 @@ def _validate_url(value: str, allowed_hosts: frozenset[str], *, allow_local_http
         ):
             raise ValueError
         return value
-    except ValueError:
+    except (ValueError, httpx.InvalidURL):
         raise RuntimeError("Calendar feed URL or redirect is not permitted") from None
 
 
@@ -151,12 +156,12 @@ def _fetch_raw() -> bytes:
         if len(raw) > MAX_FEED_BYTES:
             raise RuntimeError("Calendar feed exceeds the 2 MiB size limit")
         return raw
-    url = "https://" + ICS_URL[len("webcal://"):] if ICS_URL.startswith("webcal://") else ICS_URL
+    url = "https://" + ICS_URL[len("webcal://"):] if ICS_URL[:len("webcal://")].lower() == "webcal://" else ICS_URL
     try:
-        host = urlsplit(url).hostname
-    except ValueError:
+        host = _normalized_host(urlsplit(url).hostname or "")
+        allowed_hosts = frozenset(_normalized_host(value) for value in EXTRA_FEED_HOSTS) | frozenset({host} if host else ())
+    except (ValueError, httpx.InvalidURL):
         raise RuntimeError("Calendar feed URL is invalid") from None
-    allowed_hosts = EXTRA_FEED_HOSTS | frozenset({host.lower()} if host else ())
     allow_local_http = urlsplit(url).scheme == "http"
     headers = {"User-Agent": "ics-mcp (+https://github.com/mieweb/ics-mcp)"}
     with httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=False, trust_env=False) as client:
